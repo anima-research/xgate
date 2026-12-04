@@ -100,6 +100,20 @@ export interface XFeatureSet {
 
 // ── The grant (§5.4) ──
 
+const CAPABILITY_SEGMENT_RE = /^(\*|[A-Za-z][A-Za-z0-9_-]*)$/;
+
+/**
+ * Validate a capability pattern from `effectiveCapabilities` / `deniedCapabilities`.
+ * Each dot-separated segment must be either a single `*` wildcard or an identifier
+ * segment (rejects empty segments, leading/trailing dots, whitespace, `**`, or
+ * partial-segment wildcards like `chan*`).
+ */
+export function isValidCapabilityPattern(entry: unknown): entry is string {
+  if (typeof entry !== 'string' || entry.length === 0) return false;
+  const segments = entry.split('.');
+  return segments.every((seg) => CAPABILITY_SEGMENT_RE.test(seg));
+}
+
 /**
  * Match one `effectiveCapabilities` entry against one capability path.
  *
@@ -114,10 +128,23 @@ export interface XFeatureSet {
  * present is denied", so implying descendants would be a default-allow.
  */
 function entryMatchesPath(entry: string, path: string): boolean {
+  if (!isValidCapabilityPattern(entry) || !isCapabilityPath(path)) return false;
   const e = entry.split('.');
   const p = path.split('.');
   if (e.length !== p.length) return false;
   return e.every((seg, i) => seg === '*' || seg === p[i]);
+}
+
+/**
+ * True if two capability patterns can match any common path (exact match,
+ * wildcard vs concrete, or wildcard vs wildcard of equal depth).
+ */
+export function patternsOverlap(a: string, b: string): boolean {
+  if (!isValidCapabilityPattern(a) || !isValidCapabilityPattern(b)) return false;
+  const aSegs = a.split('.');
+  const bSegs = b.split('.');
+  if (aSegs.length !== bSegs.length) return false;
+  return aSegs.every((seg, i) => seg === '*' || bSegs[i] === '*' || seg === bSegs[i]);
 }
 
 /**
@@ -133,10 +160,11 @@ export class CapabilityGrant {
   private readonly entries: readonly string[];
 
   constructor(entries: readonly string[]) {
-    this.entries = [...entries];
+    this.entries = Object.freeze([...entries]);
   }
 
   has(path: CapabilityPath): boolean {
+    if (!isCapabilityPath(path)) return false;
     return this.entries.some((e) => entryMatchesPath(e, path));
   }
 
@@ -187,6 +215,15 @@ function stringArray(v: unknown): string[] | null {
  * NOT participate in any authorization decision" and is never consulted below.
  */
 export function validatePolicy(params: PolicyParams | undefined): PolicyValidation {
+  if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
+    return {
+      effectiveCapabilities: [],
+      deniedCapabilities: [],
+      enabled: [],
+      disabled: [],
+      malformed: 'policy params must be an object',
+    };
+  }
   const p = params ?? {};
   const effective = stringArray(p.effectiveCapabilities);
   const denied = stringArray(p.deniedCapabilities);
@@ -203,7 +240,23 @@ export function validatePolicy(params: PolicyParams | undefined): PolicyValidati
   if (effective === null || denied === null || enabled === null || disabled === null) {
     return { ...base, malformed: 'policy fields must be arrays of strings' };
   }
-  const overlap = effective.filter((e) => denied.includes(e));
+
+  const invalidEffective = effective.filter((e) => !isValidCapabilityPattern(e));
+  if (invalidEffective.length > 0) {
+    return {
+      ...base,
+      malformed: `invalid capability pattern in effectiveCapabilities: ${invalidEffective.join(', ')}`,
+    };
+  }
+  const invalidDenied = denied.filter((d) => !isValidCapabilityPattern(d));
+  if (invalidDenied.length > 0) {
+    return {
+      ...base,
+      malformed: `invalid capability pattern in deniedCapabilities: ${invalidDenied.join(', ')}`,
+    };
+  }
+
+  const overlap = effective.filter((e) => denied.some((d) => patternsOverlap(e, d)));
   if (overlap.length > 0) {
     return {
       ...base,
@@ -230,11 +283,12 @@ export type DerivationStatus =
  *     declaration was never the security boundary.
  */
 export function deriveFeatureSet(set: XFeatureSet, grant: CapabilityGrant): DerivationStatus {
+  if (!set || typeof set !== 'object') return { enabled: false, reason: 'invalid_uses' };
   const uses = set.uses;
   if (!Array.isArray(uses) || uses.length === 0) return { enabled: false, reason: 'invalid_uses' };
   if (!uses.every(isCapabilityPath)) return { enabled: false, reason: 'invalid_uses' };
 
-  const missing = uses.filter((u) => !grant.has(u as CapabilityPath));
+  const missing = [...new Set(uses.filter((u) => !grant.has(u as CapabilityPath)))];
   if (missing.length > 0) {
     return { enabled: false, reason: 'capability_denied', missingCapabilities: missing };
   }

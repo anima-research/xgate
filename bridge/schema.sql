@@ -66,7 +66,8 @@ CREATE TABLE IF NOT EXISTS api_cost_ledger (
     cost_usd        REAL DEFAULT 0,
     rate_limit      INTEGER,
     rate_remaining  INTEGER,
-    rate_reset      INTEGER
+    rate_reset      INTEGER,
+    actor           TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_ts ON api_cost_ledger(ts);

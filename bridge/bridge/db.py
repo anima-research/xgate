@@ -7,11 +7,26 @@ single writer; readers open short-lived connections in WAL mode.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from . import config
+
+_NANODOLLARS = 1_000_000_000
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when an atomic spend attempt would exceed the configured USD ceiling."""
+
+    def __init__(self, spent_usd: float, requested_usd: float, ceiling_usd: float):
+        self.spent_usd = spent_usd
+        self.requested_usd = requested_usd
+        self.ceiling_usd = ceiling_usd
+        super().__init__(
+            f"budget ceiling exceeded: spent=${spent_usd:.4f} + requested=${requested_usd:.4f} > ceiling=${ceiling_usd:.4f}"
+        )
 
 
 def _utcnow() -> datetime:
@@ -19,16 +34,67 @@ def _utcnow() -> datetime:
 
 
 def _iso(dt: datetime) -> str:
-    return dt.isoformat().replace("+00:00", "Z")
+    # Always emit fixed 6-digit microsecond precision in UTC so string ordering
+    # is strictly monotonic even when microsecond == 0 ('Z' > '.' bug).
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def connect(path=None) -> sqlite3.Connection:
-    con = sqlite3.connect(str(path or config.CACHE_DB), timeout=30)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode = WAL")
-    con.execute("PRAGMA busy_timeout = 5000")
-    con.execute("PRAGMA foreign_keys = ON")
-    return con
+def _parse_iso(value: Optional[str]) -> Optional[datetime]:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return out
+
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _exceeds_ceiling(spent_usd: float, requested_usd: float, ceiling_usd: float) -> bool:
+    spent_nd = round(spent_usd * _NANODOLLARS)
+    req_nd = round(requested_usd * _NANODOLLARS)
+    ceil_nd = round(ceiling_usd * _NANODOLLARS)
+    return spent_nd + req_nd > ceil_nd
+
+
+def connect(
+    path=None,
+    *,
+    busy_timeout_ms: Optional[int] = None,
+    isolation_level: Optional[str] = "",
+) -> sqlite3.Connection:
+    timeout_ms = config.BUSY_TIMEOUT_MS if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
+    con = sqlite3.connect(
+        str(path or config.CACHE_DB),
+        timeout=max(timeout_ms / 1000.0, 0.1),
+        isolation_level=isolation_level,
+    )
+    try:
+        con.row_factory = sqlite3.Row
+        # Set busy_timeout BEFORE journal_mode so concurrent WAL setup honors it.
+        con.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("PRAGMA foreign_keys = ON")
+        return con
+    except Exception:
+        con.close()
+        raise
 
 
 class Repo:
@@ -38,11 +104,16 @@ class Repo:
     share across the threading HTTP server without per-thread state.
     """
 
-    def __init__(self, db_path=None):
+    def __init__(self, db_path=None, busy_timeout_ms: Optional[int] = None):
         self.db_path = db_path or config.CACHE_DB
+        self.busy_timeout_ms = busy_timeout_ms
 
-    def _con(self) -> sqlite3.Connection:
-        return connect(self.db_path)
+    def _con(self, *, isolation_level: Optional[str] = "") -> sqlite3.Connection:
+        return connect(
+            self.db_path,
+            busy_timeout_ms=self.busy_timeout_ms,
+            isolation_level=isolation_level,
+        )
 
     # ----- normalization -----
 
@@ -114,7 +185,7 @@ class Repo:
         con = self._con()
         try:
             row = con.execute(
-                "SELECT author_id FROM tweets WHERE author_username = ? AND author_id IS NOT NULL "
+                "SELECT author_id FROM tweets WHERE author_username = ? COLLATE NOCASE AND author_id IS NOT NULL "
                 "ORDER BY created_at DESC LIMIT 1",
                 (handle.lstrip("@"),),
             ).fetchone()
@@ -127,7 +198,7 @@ class Repo:
         con = self._con()
         try:
             row = con.execute(
-                "SELECT MAX(created_at) AS m FROM tweets WHERE author_id = ? OR author_username = ?",
+                "SELECT MAX(created_at) AS m FROM tweets WHERE author_id = ? OR author_username = ? COLLATE NOCASE",
                 (author_id, handle.lstrip("@")),
             ).fetchone()
             return row["m"] if row else None
@@ -160,7 +231,7 @@ class Repo:
         con = self._con()
         try:
             row = con.execute(
-                "SELECT * FROM users WHERE handle = ? OR author_id = ?", (h, h)
+                "SELECT * FROM users WHERE handle = ? COLLATE NOCASE OR author_id = ?", (h, h)
             ).fetchone()
             return dict(row) if row else None
         finally:
@@ -175,7 +246,7 @@ class Repo:
             row = con.execute(
                 "SELECT author_id, author_username, COUNT(*) AS n, "
                 "MIN(created_at) AS first_seen, MAX(created_at) AS last_seen "
-                "FROM tweets WHERE author_username = ? OR author_id = ? "
+                "FROM tweets WHERE author_username = ? COLLATE NOCASE OR author_id = ? "
                 "GROUP BY author_id, author_username ORDER BY n DESC LIMIT 1",
                 (h, h),
             ).fetchone()
@@ -200,7 +271,7 @@ class Repo:
         author_id = h if h.isdigit() else self.resolve_handle(h)
         con = self._con()
         try:
-            sql = ("SELECT * FROM tweets WHERE (author_id = ? OR author_username = ?)")
+            sql = ("SELECT * FROM tweets WHERE (author_id = ? OR author_username = ? COLLATE NOCASE)")
             params: list[Any] = [author_id, h]
             if before:
                 sql += " AND created_at < ?"
@@ -343,20 +414,32 @@ class Repo:
             ).fetchone()
             if not row or not row["expires_at"]:
                 return False
-            return row["expires_at"] > _iso(_utcnow())
+            expires = _parse_iso(row["expires_at"])
+            if expires is None:
+                return False
+            return expires > _utcnow()
         finally:
             con.close()
 
-    def mark_fresh(self, resource_key: str, kind: str, ttl: int, cursor: Optional[str] = None) -> None:
-        con = self._con()
+    def mark_fresh(self, resource_key: str, kind: str, ttl: float, cursor: Optional[str] = None) -> None:
+        ttl_s = float(ttl)
+        if not math.isfinite(ttl_s):
+            raise ValueError(f"ttl must be finite, got {ttl!r}")
+        con = self._con(isolation_level=None)
         try:
             now = _utcnow()
+            expires = now + timedelta(seconds=max(0.0, ttl_s))
+            con.execute("BEGIN IMMEDIATE")
             con.execute(
                 "INSERT OR REPLACE INTO resource_freshness "
                 "(resource_key, kind, last_fetched, cursor, expires_at) VALUES (?,?,?,?,?)",
-                (resource_key, kind, _iso(now), cursor, _iso(now + timedelta(seconds=ttl))),
+                (resource_key, kind, _iso(now), cursor, _iso(expires)),
             )
-            con.commit()
+            con.execute("COMMIT")
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
         finally:
             con.close()
 
@@ -368,22 +451,68 @@ class Repo:
             ).fetchone()
             if not row:
                 return None
-            if row["expires_at"] and row["expires_at"] <= _iso(_utcnow()):
-                return None
+            if row["expires_at"]:
+                expires = _parse_iso(row["expires_at"])
+                if expires is None or expires <= _utcnow():
+                    return None
             return row["reason"]
         finally:
             con.close()
 
-    def mark_negative(self, resource_key: str, reason: str, ttl: int = config.NEGATIVE_TTL) -> None:
-        con = self._con()
+    def mark_negative(self, resource_key: str, reason: str, ttl: float = config.NEGATIVE_TTL) -> None:
+        ttl_s = float(ttl)
+        if not math.isfinite(ttl_s):
+            raise ValueError(f"ttl must be finite, got {ttl!r}")
+        con = self._con(isolation_level=None)
         try:
             now = _utcnow()
+            expires = now + timedelta(seconds=max(0.0, ttl_s))
+            con.execute("BEGIN IMMEDIATE")
             con.execute(
                 "INSERT OR REPLACE INTO negative_cache (resource_key, reason, seen_at, expires_at) "
                 "VALUES (?,?,?,?)",
-                (resource_key, reason, _iso(now), _iso(now + timedelta(seconds=ttl))),
+                (resource_key, reason, _iso(now), _iso(expires)),
             )
-            con.commit()
+            con.execute("COMMIT")
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+
+    def purge_expired(self, now: Optional[datetime] = None) -> dict[str, int]:
+        """Evict expired rows from resource_freshness and negative_cache atomically."""
+        cutoff = (now or _utcnow()).astimezone(timezone.utc)
+        con = self._con(isolation_level=None)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            stale_fresh = [
+                r["resource_key"]
+                for r in con.execute("SELECT resource_key, expires_at FROM resource_freshness")
+                if (exp := _parse_iso(r["expires_at"])) is None or exp <= cutoff
+            ]
+            stale_neg = [
+                r["resource_key"]
+                for r in con.execute("SELECT resource_key, expires_at FROM negative_cache")
+                if r["expires_at"] and ((exp := _parse_iso(r["expires_at"])) is None or exp <= cutoff)
+            ]
+            if stale_fresh:
+                con.executemany(
+                    "DELETE FROM resource_freshness WHERE resource_key = ?",
+                    [(k,) for k in stale_fresh],
+                )
+            if stale_neg:
+                con.executemany(
+                    "DELETE FROM negative_cache WHERE resource_key = ?",
+                    [(k,) for k in stale_neg],
+                )
+            con.execute("COMMIT")
+            return {"resource_freshness": len(stale_fresh), "negative_cache": len(stale_neg)}
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
         finally:
             con.close()
 
@@ -401,23 +530,137 @@ class Repo:
         finally:
             con.close()
 
+    @staticmethod
+    def _validated_cost_row(call: dict) -> tuple:
+        r = call.get("resources") or {}
+        posts_data = _validate_non_negative_int(r.get("posts_data", 0), "posts_data")
+        posts_inc = _validate_non_negative_int(r.get("posts_includes", 0), "posts_includes")
+        users = _validate_non_negative_int(r.get("users", 0), "users")
+        media = _validate_non_negative_int(r.get("media", 0), "media")
+        cost_usd = _validate_non_negative_float(call.get("cost_usd", 0), "cost_usd")
+        return (
+            call.get("ts") or _iso(_utcnow()),
+            call.get("endpoint"),
+            call.get("kind"),
+            call.get("status"),
+            posts_data + posts_inc,
+            users,
+            media,
+            cost_usd,
+            call.get("rate_limit"),
+            call.get("rate_remaining"),
+            call.get("rate_reset"),
+            call.get("actor") or config.request_actor(),
+        )
+
     def record_cost(self, call: dict) -> None:
-        con = self._con()
+        row = self._validated_cost_row(call)
+        con = self._con(isolation_level=None)
         try:
-            r = call.get("resources", {})
+            con.execute("BEGIN IMMEDIATE")
             con.execute(
                 "INSERT INTO api_cost_ledger "
                 "(ts, endpoint, kind, status, posts, users, media, cost_usd, "
                 " rate_limit, rate_remaining, rate_reset, actor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (call.get("ts"), call.get("endpoint"), call.get("kind"), call.get("status"),
-                 r.get("posts_data", 0) + r.get("posts_includes", 0), r.get("users", 0),
-                 r.get("media", 0), call.get("cost_usd", 0),
-                 call.get("rate_limit"), call.get("rate_remaining"), call.get("rate_reset"),
-                 call.get("actor") or config.request_actor()),
+                row,
             )
-            con.commit()
+            con.execute("COMMIT")
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
         finally:
             con.close()
+
+    def record_cost_if_within_budget(
+        self,
+        call: dict,
+        ceiling_usd: Optional[float] = None,
+    ) -> bool:
+        """Atomically verify spend + call cost <= ceiling_usd and insert under BEGIN IMMEDIATE.
+
+        Returns True if recorded, False if the spend would exceed ceiling_usd.
+        Eliminates TOCTOU races between checking budget() and calling record_cost().
+        """
+        row = self._validated_cost_row(call)
+        cost_usd = row[7]
+        ceiling = config.BUDGET_CEILING_USD if ceiling_usd is None else ceiling_usd
+        if ceiling is not None:
+            ceiling = _validate_non_negative_float(ceiling, "ceiling_usd")
+
+        con = self._con(isolation_level=None)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if ceiling is not None:
+                spent = float(
+                    con.execute("SELECT COALESCE(SUM(cost_usd), 0.0) FROM api_cost_ledger").fetchone()[0]
+                )
+                if _exceeds_ceiling(spent, cost_usd, ceiling):
+                    con.execute("ROLLBACK")
+                    return False
+            con.execute(
+                "INSERT INTO api_cost_ledger "
+                "(ts, endpoint, kind, status, posts, users, media, cost_usd, "
+                " rate_limit, rate_remaining, rate_reset, actor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                row,
+            )
+            con.execute("COMMIT")
+            return True
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+
+    def spend_within_budget(
+        self,
+        call: dict,
+        ceiling_usd: Optional[float] = None,
+    ) -> dict:
+        """Atomically check and record spend under BEGIN IMMEDIATE, raising BudgetExceededError if over cap."""
+        row = self._validated_cost_row(call)
+        cost_usd = row[7]
+        ceiling = config.BUDGET_CEILING_USD if ceiling_usd is None else ceiling_usd
+        if ceiling is not None:
+            ceiling = _validate_non_negative_float(ceiling, "ceiling_usd")
+
+        con = self._con(isolation_level=None)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            spent = float(
+                con.execute("SELECT COALESCE(SUM(cost_usd), 0.0) FROM api_cost_ledger").fetchone()[0]
+            )
+            if ceiling is not None and _exceeds_ceiling(spent, cost_usd, ceiling):
+                con.execute("ROLLBACK")
+                raise BudgetExceededError(spent, cost_usd, ceiling)
+            con.execute(
+                "INSERT INTO api_cost_ledger "
+                "(ts, endpoint, kind, status, posts, users, media, cost_usd, "
+                " rate_limit, rate_remaining, rate_reset, actor) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                row,
+            )
+            con.execute("COMMIT")
+            new_total = spent + cost_usd
+            return {
+                "spent_usd": new_total,
+                "remaining_usd": max(0.0, ceiling - new_total) if ceiling is not None else None,
+            }
+        except Exception:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+
+    def remaining_budget(self, ceiling_usd: Optional[float] = None) -> Optional[float]:
+        """Remaining USD before ceiling_usd (None if no ceiling is configured)."""
+        ceiling = config.BUDGET_CEILING_USD if ceiling_usd is None else ceiling_usd
+        if ceiling is None:
+            return None
+        ceiling = _validate_non_negative_float(ceiling, "ceiling_usd")
+        spent = float(self.budget()["total_usd"])
+        return max(0.0, ceiling - spent)
 
     def budget(self, by_actor: bool = False) -> dict:
         con = self._con()
