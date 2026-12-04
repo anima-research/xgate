@@ -49,6 +49,13 @@ POLL_INTERVAL = float(os.environ.get("X_BRIDGE_POLL_INTERVAL", "60"))
 ALLOW_FETCH = os.environ.get("X_BRIDGE_ALLOW_FETCH", "").lower() in ("1", "true", "yes")
 BEARER = os.environ.get("X_BRIDGE_BEARER") or os.environ.get("BEARER")
 
+# Optional hard USD ceiling across api_cost_ledger (None = unlimited).
+_raw_ceiling = os.environ.get("X_BRIDGE_BUDGET_CEILING_USD", "").strip()
+BUDGET_CEILING_USD: float | None = float(_raw_ceiling) if _raw_ceiling else None
+
+# SQLite busy timeout in milliseconds for concurrent readers/writers under WAL.
+BUSY_TIMEOUT_MS = max(0, int(os.environ.get("X_BRIDGE_BUSY_TIMEOUT_MS", "5000")))
+
 # --- Server ---
 HOST = os.environ.get("X_BRIDGE_HOST", "127.0.0.1")
 PORT = int(os.environ.get("X_BRIDGE_PORT", "8810"))

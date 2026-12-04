@@ -16,6 +16,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from . import config
+from .db import BudgetExceededError
 
 
 class XApiError(RuntimeError):
@@ -33,6 +34,12 @@ class XClient:
         self.repo = repo
 
     def _call(self, endpoint: str, params: dict, kind: str) -> dict:
+        if self.repo is not None and config.BUDGET_CEILING_USD is not None:
+            remaining = self.repo.remaining_budget(config.BUDGET_CEILING_USD)
+            if remaining is not None and remaining <= 0.0:
+                spent = float(self.repo.budget()["total_usd"])
+                raise BudgetExceededError(spent, 0.0, config.BUDGET_CEILING_USD)
+
         url = f"{config.API_BASE}{endpoint}?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.bearer}"})
         try:
